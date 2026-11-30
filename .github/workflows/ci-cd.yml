@@ -1,0 +1,105 @@
+name: CI/CD Termômetro
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  IMAGE: termometro:${{ github.sha }}
+
+jobs:
+  test:
+    name: Teste
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - run: npm test
+
+  build:
+    name: Build
+    needs: test
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Construir e exportar a imagem Docker
+        run: |
+          docker build --tag "$IMAGE" .
+          docker save --output image.tar "$IMAGE"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: imagem-docker
+          path: image.tar
+          if-no-files-found: error
+          retention-days: 7
+
+  deploy:
+    name: Deploy (${{ matrix.target }})
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [Kubernetes, Nomad]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: imagem-docker
+      - name: Restaurar a imagem do build
+        run: docker load --input image.tar
+
+      - name: Criar cluster Kubernetes com kind
+        if: matrix.target == 'Kubernetes'
+        uses: helm/kind-action@v1
+        with:
+          cluster_name: termometro
+      - name: Aplicar manifestos e verificar a API
+        if: matrix.target == 'Kubernetes'
+        run: |
+          kind load docker-image "$IMAGE" --name termometro
+          bash scripts/deploy-k8s.sh "$IMAGE"
+
+      - name: Instalar Nomad
+        if: matrix.target == 'Nomad'
+        env:
+          NOMAD_VERSION: '1.10.5'
+        run: |
+          archive="nomad_${NOMAD_VERSION}_linux_amd64.zip"
+          sums="nomad_${NOMAD_VERSION}_SHA256SUMS"
+          release="https://releases.hashicorp.com/nomad/${NOMAD_VERSION}"
+          curl -fsSLO "$release/$archive"
+          curl -fsSLO "$release/$sums"
+          awk -v file="$archive" '$2 == file { print }' "$sums" | sha256sum --check
+          sudo unzip -o "$archive" nomad -d /usr/local/bin
+          nomad version
+      - name: Executar o job Nomad e verificar a API
+        if: matrix.target == 'Nomad'
+        run: |
+          sudo nomad agent -dev -bind=127.0.0.1 > "$RUNNER_TEMP/nomad.log" 2>&1 &
+          timeout 45s bash -c '
+            until curl -fsS --max-time 2 http://127.0.0.1:4646/v1/status/leader 2>/dev/null \
+              | jq -e "length > 0" > /dev/null; do
+              sleep 1
+            done
+          '
+          nomad job validate -var="image=$IMAGE" nomad/termometro.nomad.hcl
+          nomad job run -var="image=$IMAGE" nomad/termometro.nomad.hcl
+          nomad job status termometro
+          bash scripts/smoke.sh http://127.0.0.1:18080
+      - name: Mostrar log do agente Nomad
+        if: failure() && matrix.target == 'Nomad'
+        run: |
+          if [[ -f "$RUNNER_TEMP/nomad.log" ]]; then
+            tail -n 150 "$RUNNER_TEMP/nomad.log"
+          fi

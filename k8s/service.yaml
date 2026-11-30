@@ -1,0 +1,14 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: termometro
+  labels:
+    app: termometro
+spec:
+  type: ClusterIP
+  selector:
+    app: termometro
+  ports:
+    - name: http
+      port: 80
+      targetPort: http
